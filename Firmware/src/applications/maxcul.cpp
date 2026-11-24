@@ -7,6 +7,7 @@ MaxCul::MaxCul(const JsonObject &conf): server(TCP_PORT) {
     (void) conf;
     freq = 868300000UL;
     creditUpdated = millis();
+    txLimitEnabled = conf["txLimitEnabled"] | true;
     const Rfm69::Rfm69Config cfg[] = {
         {Rfm69::RegDataModul, 0},
         {Rfm69::RegFdevMsb, 0x01},
@@ -306,12 +307,14 @@ void MaxCul::prepareSend(uint32_t delayMs) {
 void MaxCul::startSend() {
     uint16_t preamble = tx.longPreamble ? LONG_PREAMBLE : SHORT_PREAMBLE;
     uint32_t cost = airtimeUs(tx.size, preamble);
-    if (creditUs < cost) {
-        sendError(tx.clientId, F("LOVF"));
-        restartReceive();
-        return;
-    }
-    creditUs -= cost;
+    if (txLimitEnabled) {
+        if (creditUs < cost) {
+            sendError(tx.clientId, F("LOVF"));
+            restartReceive();
+            return;
+        }
+        creditUs -= cost;
+    }    
     memcpy(wire, tx.frame, tx.size);
     uint16_t crc = crc16(wire, tx.size);
     wire[tx.size] = crc >> 8;

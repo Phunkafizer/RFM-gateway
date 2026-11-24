@@ -1064,6 +1064,7 @@
                             <input id="gw868_interval" type="text">
                         </div>
                     </div>
+
                     <div class="row" id="gw868_custom_row" hidden>
                         <div class="col50">
                             <h3 class="field-label">Preamble (hex bytes)</h3>
@@ -1078,10 +1079,16 @@
 
                 <div class="appsettings" hidden>
                 </div>
+
                 <div class="appsettings" hidden>
                     <p>MAX! CUL emulation on TCP port 2323. In Home Assistant's MAX! via CUL
                         integration, enter this gateway's hostname or IP and port 2323.
                         Pair devices in that integration. MQTT is not required.</p>
+                    <div class="row">
+                        <div class="col50">
+                            <input id="max_tx_limit" type="checkbox" value="0" checked><span>duty cycle 1% limit</span>
+                        </div>
+                    </div>
                 </div>
             </fieldset>
 
@@ -1353,9 +1360,12 @@
 
                         case 2: // 868 MHz FS20 gateway
                             break;
+                        
+                        case 3: // MAX CUL gateway
+                            _("#max_tx_limit").checked = appSettings["txLimitEnabled"] ?? true;
+                            break;
                         }
                     }
-
                     _("#txPwrSlider").value = parseInt(config["txPwr"]);
                     _("#txPwrSlider").dispatchEvent(new CustomEvent('input'));
 
@@ -1587,6 +1597,15 @@
                         "interval": parseInt(_("#gw868_interval").value),
                         "preamble": _("#gw868_preamble").value,
                         "baudrate": parseInt(_("#gw868_baudrate").value) || 0
+                    }
+                    break;
+
+                case 2: // FS20 gateway
+                    break;
+
+                case 3: // MAX CUL gateway
+                    param["config"]["appSettings"] = {
+                        "txLimitEnabled": _("#max_tx_limit").checked
                     }
                     break;
 
