@@ -1,8 +1,16 @@
-"""Radio frequency transmitter platform for RFM Gateway."""
+"""Radio frequency transmitter and receiver platform for RFM Gateway."""
 
+import asyncio
+import logging
 from typing import TYPE_CHECKING
 
-from homeassistant.components.radio_frequency import RadioFrequencyTransmitterEntity
+from rf_protocols import ModulationType
+
+from homeassistant.components.radio_frequency import (
+    RadioFrequencyReceivedSignal,
+    RadioFrequencyReceiverEntity,
+    RadioFrequencyTransmitterEntity,
+)
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
@@ -16,6 +24,8 @@ from . import RuntimeData
 from .client import RfmGatewayConnectionError, RfmGatewayProtocolError
 from .const import CONF_HOST, DOMAIN
 
+_LOGGER = logging.getLogger(__name__)
+
 
 async def async_setup_entry(
     _hass: HomeAssistant,
@@ -23,7 +33,14 @@ async def async_setup_entry(
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Set up the RFM Gateway radio frequency platform."""
-    async_add_entities([RfmGatewayTransmitter(entry)])
+    data: RuntimeData = entry.runtime_data
+    entities: list[RadioFrequencyTransmitterEntity | RadioFrequencyReceiverEntity] = []
+    if data.capabilities.supports_transmit:
+        entities.append(RfmGatewayTransmitter(entry))
+    if data.capabilities.supports_receive:
+        entities.append(RfmGatewayReceiver(entry))
+    if entities:
+        async_add_entities(entities)
 
 
 class RfmGatewayTransmitter(RadioFrequencyTransmitterEntity):
@@ -95,6 +112,119 @@ def _modulation_to_str(modulation) -> str:
     if "." in text:
         text = text.rsplit(".", maxsplit=1)[-1]
     return text.strip().lower()
+
+
+def _str_to_modulation(modulation: str) -> ModulationType:
+    """Convert a modulation string token to ModulationType."""
+    token = modulation.strip().upper()
+    try:
+        return ModulationType(token)
+    except ValueError:
+        return ModulationType.OOK
+
+
+class RfmGatewayReceiver(RadioFrequencyReceiverEntity):
+    """Entity representing a gateway-backed RF receiver."""
+
+    _attr_has_entity_name = True
+    _attr_should_poll = False
+
+    def __init__(self, entry: ConfigEntry) -> None:
+        """Initialize the RFM receiver entity."""
+        self._entry = entry
+        data: RuntimeData = entry.runtime_data
+        self._client = data.client
+        self._caps = data.capabilities
+
+        host = entry.data[CONF_HOST]
+        name = self._caps.device_name or "RFM Gateway"
+        config_unique_id = entry.unique_id or host
+
+        self._attr_unique_id = f"{config_unique_id}_rf_rx"
+        self._attr_name = "Radio Frequency Receiver"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, config_unique_id)},
+            name=name,
+            manufacturer="Seegel Systeme",
+            model="RFM Gateway",
+            configuration_url=self._client.base_url,
+        )
+        self._attr_available = True
+        self._host = host
+        self._listen_task: asyncio.Task[None] | None = None
+
+    @property
+    def supported_frequency_ranges(self) -> list[tuple[int, int]]:
+        """Return supported frequency ranges in Hz."""
+        return self._caps.supported_frequency_ranges
+
+    async def async_added_to_hass(self) -> None:
+        """Start streaming received RF signals from the gateway."""
+        await super().async_added_to_hass()
+        self._listen_task = self._entry.async_create_background_task(
+            self.hass,
+            self._async_listen_loop(),
+            name=f"rfm_gateway_rx_{self._host}",
+        )
+
+    async def async_will_remove_from_hass(self) -> None:
+        """Stop the RX stream background task."""
+        if self._listen_task is not None:
+            self._listen_task.cancel()
+            try:
+                await self._listen_task
+            except asyncio.CancelledError:
+                pass
+            self._listen_task = None
+        await super().async_will_remove_from_hass()
+
+    async def _async_listen_loop(self) -> None:
+        """Maintain the SSE receive stream with automatic reconnect backoff."""
+        backoff_s = 2.0
+        while True:
+            try:
+                async for timings_us, freq_hz, modulation in (
+                    self._client.async_iter_received_signals(
+                        self._caps.receive_stream_path
+                    )
+                ):
+                    backoff_s = 2.0
+                    if not self._attr_available:
+                        self._attr_available = True
+                        self.async_write_ha_state()
+
+                    self._handle_received_signal(
+                        RadioFrequencyReceivedSignal(
+                            timings=timings_us,
+                            frequency=freq_hz or self._caps.receive_frequency_hz,
+                            modulation=_str_to_modulation(modulation),
+                        )
+                    )
+                _LOGGER.debug(
+                    "RF receive stream closed by %s, reconnecting in %.0fs",
+                    self._host,
+                    backoff_s,
+                )
+            except asyncio.CancelledError:
+                raise
+            except (RfmGatewayConnectionError, RfmGatewayProtocolError) as err:
+                _LOGGER.debug(
+                    "RF receive stream error from %s (%s), retrying in %.0fs",
+                    self._host,
+                    err,
+                    backoff_s,
+                )
+                if self._attr_available:
+                    self._attr_available = False
+                    self.async_write_ha_state()
+            except Exception:  # noqa: BLE001
+                _LOGGER.exception("Unexpected error in RF receive stream for %s", self._host)
+                if self._attr_available:
+                    self._attr_available = False
+                    self.async_write_ha_state()
+
+            await asyncio.sleep(backoff_s)
+            backoff_s = min(backoff_s * 2.0, 30.0)
 
 
 def _format_frequency_ranges(ranges: list[tuple[int, int]]) -> str:

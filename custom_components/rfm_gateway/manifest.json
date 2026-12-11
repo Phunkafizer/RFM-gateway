@@ -9,7 +9,7 @@
   "iot_class": "local_push",
   "issue_tracker": "https://github.com/Phunkafizer/RFM-gateway/issues/",
   "quality_scale": "bronze",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "zeroconf": [
     {
       "properties": {

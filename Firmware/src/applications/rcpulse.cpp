@@ -2,13 +2,16 @@
 
 const uint8_t SEPERATION_LEN = 120;
 const uint8_t MIN_NUM_PULSES = 48;
+const uint32_t RX_KEEPALIVE_INTERVAL_MS = 15000;
 PGM_P EP_RF_CAPABILITIES = "/api/rf/capabilities";
 PGM_P EP_RF_TRANSMIT = "/api/rf/transmit";
+PGM_P EP_RF_RECEIVE = "/api/rf/receive";
 PGM_P PARAM_TIMEBASE_US = "timings_us";
 PGM_P PARAM_TIMEBASE = "timebase";
 PGM_P PARAM_REPEAT_COUNT = "repeat_count";
 PGM_P PARAM_TIMINGS = "timings";
 PGM_P PARAM_FREQUENCY = "frequency";
+PGM_P PARAM_FREQUENCY_HZ = "frequency_hz";
 
 RcPulseTransceiver::RcPulseTransceiver(const uint32_t freq, const uint32_t f_low, const uint32_t f_high):
         bufPos(0),
@@ -17,7 +20,9 @@ RcPulseTransceiver::RcPulseTransceiver(const uint32_t freq, const uint32_t f_low
         f_low(f_low),
         f_high(f_high),
         pulseLen(1),
-        txMode(TX_IDLE) {
+        txMode(TX_IDLE),
+        rxEvents(EP_RF_RECEIVE),
+        lastRxKeepaliveMs(0) {
     Rfm69::Rfm69Config cfg[] = {
         {Rfm69::RegRxBw, Rfm69::DccFreq::DCC_0_125 | Rfm69::RXBWASK_250KHZ},
         {Rfm69::RegSyncConfig, 1<<6}, // no sync, FifoFillCondition set
@@ -33,7 +38,13 @@ RcPulseTransceiver::RcPulseTransceiver(const uint32_t freq, const uint32_t f_low
     rfm69->writeConfig(cfg, sizeof(cfg) / sizeof(cfg[0]));
     rfm69->setBitrate(BITRATE);
     rfm69->setTxPower(13);
+    websrv.addHandler(&rxEvents);
     restartReceive();
+}
+
+RcPulseTransceiver::~RcPulseTransceiver() {
+    rxEvents.close();
+    websrv.removeHandler(&rxEvents);
 }
 
 void RcPulseTransceiver::restartReceive() {
@@ -94,13 +105,21 @@ void RcPulseTransceiver::loop() {
     case TX_DRAIN:
         if (rfm69->getFifoLevel() == Rfm69::FIFO_EMPTY) {
             txMode = TX_IDLE;
-            rfm69->startReceive(0);
+            restartReceive();
         }
         return;
 
     case TX_IDLE:
     default:
         break;
+    }
+
+    if (rxEvents.count() > 0) {
+        const uint32_t now = millis();
+        if (now - lastRxKeepaliveMs >= RX_KEEPALIVE_INTERVAL_MS) {
+            lastRxKeepaliveMs = now;
+            rxEvents.send("", "keepalive", now);
+        }
     }
 
     if (txQue.size() > 0) {
@@ -145,6 +164,7 @@ void RcPulseTransceiver::loop() {
                         }
 
                         if (cnt1 < 5) {
+                            publishRxFrame(pulseBuf, bufLen);
                             ws.textAll(F("<div class='rfframe'>"));
                             if (!RcCodec::decode(pulseBuf, bufLen)) {
                                 // no matching decoder found
@@ -162,6 +182,33 @@ void RcPulseTransceiver::loop() {
             }
         }
     }
+}
+
+void RcPulseTransceiver::publishRxFrame(const uint8_t *pulses, uint8_t len) {
+    if (rxEvents.count() == 0 || len < 2)
+        return;
+
+    // pulseBuf ends with the LOW separation gap; start on the first HIGH mark.
+    const uint8_t start = (len & 1) ? 1 : 0;
+    const uint32_t stepUs = 1000000UL / BITRATE;
+
+    String payload;
+    payload.reserve(static_cast<size_t>(len - start) * 6 + 64);
+    payload += F("{\"timings_us\":[");
+    bool isHigh = true;
+    for (uint8_t i = start; i < len; i++) {
+        if (i > start)
+            payload += ',';
+        const int32_t us = static_cast<int32_t>(pulses[i]) * static_cast<int32_t>(stepUs);
+        payload += String(isHigh ? us : -us);
+        isHigh = !isHigh;
+    }
+    payload += F("],\"frequency_hz\":");
+    payload += String(freq);
+    payload += F(",\"modulation\":\"ook\"}");
+
+    lastRxKeepaliveMs = millis();
+    rxEvents.send(payload.c_str(), nullptr, lastRxKeepaliveMs);
 }
 
 void RcPulseTransceiver::rotateBuf(uint8_t pos) {
@@ -209,6 +256,11 @@ void RcPulseTransceiver::handleRequest(AsyncWebServerRequest *request) {
 
             JsonArray mods = doc[F("supported_modulations")].to<JsonArray>();
             mods.add(F("ook"));
+
+            doc[F("supports_transmit")] = true;
+            doc[F("supports_receive")] = true;
+            doc[F("receive_frequency_hz")] = freq;
+            doc[F("receive_stream_path")] = FPSTR(EP_RF_RECEIVE);
 
             AsyncResponseStream *response = request->beginResponseStream(FPSTR(APP_JSON));
             serializeJson(doc, *response);
@@ -280,7 +332,9 @@ void RcPulseTransceiver::handleBody(AsyncWebServerRequest *request __attribute__
                     pulseBuf[bufLen++] = RcCodec::encodeTb(abs(p.as<int16_t>()) * timebase);
 
                 txRepeats = doc[FPSTR(PARAM_REPEAT_COUNT)] | 3;
-                if (doc[FPSTR(PARAM_FREQUENCY)].is<uint32_t>())
+                if (doc[FPSTR(PARAM_FREQUENCY_HZ)].is<uint32_t>())
+                    rfm69->setFreq(doc[FPSTR(PARAM_FREQUENCY_HZ)]);
+                else if (doc[FPSTR(PARAM_FREQUENCY)].is<uint32_t>())
                     rfm69->setFreq(doc[FPSTR(PARAM_FREQUENCY)]);
                 sendPulseBuf();
                 request->send(200);

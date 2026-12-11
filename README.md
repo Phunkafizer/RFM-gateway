@@ -87,22 +87,25 @@ g++ -std=c++17 -Wall -Wextra -Werror test/maxcul/test_protocol.cpp -o maxcul-tes
 ## Home Assistant custom integration
 
 The RFM Gateway integration connects Home Assistant directly to the gateway's
-local HTTP API and provides a radio frequency transmitter. MQTT is not required
-for this integration.
+local HTTP API and provides native Home Assistant `radio_frequency` transmitter
+and receiver entities. MQTT is not required for this integration.
 
 ### Requirements
 
 - Home Assistant 2026.5.0 or newer
 - A gateway reachable from Home Assistant over the local network
-- Firmware exposing `GET /api/rf/capabilities` and `POST /api/rf/transmit`
-  (implemented by the RC pulse application in this repository)
+- Firmware exposing `GET /api/rf/capabilities`, `POST /api/rf/transmit`, and
+  (for RF reception) the Server-Sent Events stream `GET /api/rf/receive`
+  (implemented by the RC pulse application in this repository and by RaspyRFM's
+  `rcpulsegw.py`)
 - A radio module and antenna suitable for the devices you want to control
 
 Compatibility depends on the firmware's RF API, not only its version number.
 Check `http://<gateway-host>/api/rf/capabilities` for a JSON response containing
-`supported_frequency_ranges` and `supported_modulations`. Replace
-`<gateway-host>` with the gateway's hostname or IP address; include the port if
-it is not 80.
+`supported_frequency_ranges` and `supported_modulations` (and optionally
+`supports_transmit`, `supports_receive`, `receive_frequency_hz`, and
+`receive_stream_path` for reception support). Replace `<gateway-host>` with the
+gateway's hostname or IP address; include the port if it is not 80.
 
 ### Installation
 
@@ -156,17 +159,26 @@ No MQTT credentials or HTTP authentication settings are required.
 
 ### Supported functions and limitations
 
-- Creates one radio frequency transmitter entity for each configured gateway.
-- Sends raw RF commands through the gateway's HTTP transmit endpoint.
+- Creates a radio frequency transmitter entity (`RadioFrequencyTransmitterEntity`)
+  for each gateway reporting transmit support (`supports_transmit`, default `true`).
+- Creates a radio frequency receiver entity (`RadioFrequencyReceiverEntity`)
+  for each gateway reporting receive support (`supports_receive: true`).
+- Sends raw RF commands through the gateway's HTTP transmit endpoint
+  (`POST /api/rf/transmit`).
+- Streams received raw OOK RF frames in real time over Server-Sent Events
+  (`GET /api/rf/receive`, signed microsecond timings) into Home Assistant's
+  `radio_frequency` platform with automatic reconnect backoff.
 - Uses frequency ranges and modulations reported by the gateway.
-- Can be used by compatible Home Assistant RF device integrations; it does not
-  automatically create entities for every nearby RF device.
-- This custom integration does not provide RF reception, sensor decoding, or
-  MQTT discovery. The firmware's MQTT features are separate.
+- Can be used by compatible Home Assistant RF device integrations and tools
+  such as [Radio Tools](https://github.com/Phunkafizer/ha-radio-tools); it does
+  not automatically create device entities for every nearby RF device.
+- Protocol-specific sensor decoding and MQTT discovery remain separate firmware
+  features; this integration forwards raw RF signals directly to Home Assistant.
 - Communication uses unencrypted local HTTP. Keep the gateway on a trusted
   network and do not expose its API to the internet.
 - The transmitter becomes unavailable after a failed transmission and becomes
-  available again after a successful transmission; it is not periodically polled.
+  available again after a successful transmission; the receiver tracks the
+  live SSE stream connection state. Neither entity is periodically polled.
 
 ### Troubleshooting
 
